@@ -11,7 +11,7 @@ use ratatui::{
     backend::CrosstermBackend,
     layout::{Alignment, Rect},
     style::{Color, Style},
-    text::{Line, Text},
+    text::{Line, Span, Text},
     widgets::{Paragraph, canvas::Canvas},
 };
 use std::f64::consts::TAU;
@@ -34,6 +34,429 @@ const TITLE_ASCII: [&str; 12] = [
     r"                        \____|__  (____  /__|  |____/\___  / \____/|__|  \____/   \___  /   /_______  /_______  / ____",
     r"                                \/     \/           /_____/                           \/            \/        \/  \/\/",
 ];
+const MODE_DURATION: f64 = 18.0;
+
+#[derive(Copy, Clone)]
+enum AnimationMode {
+    Blobfield,
+    NeonWave,
+    CyberRain,
+}
+
+struct AnimationApp {
+    perlin: Perlin,
+    rng: LcgRng,
+    blobs: Vec<Blob>,
+    wave: WaveState,
+    matrix: MatrixState,
+    bounds: (f64, f64),
+    size: Rect,
+    mode_index: usize,
+    seconds_since_switch: f64,
+    frame_counter: u64,
+}
+
+impl AnimationApp {
+    fn new(size: Rect) -> Self {
+        let bounds = canvas_extent(size);
+        let mut rng = LcgRng::from_entropy();
+        let perlin = Perlin::new(0);
+        let blob_count = compute_blob_count(bounds);
+        let blobs = make_blobs(bounds, blob_count, &mut rng);
+        let mut matrix = MatrixState::new();
+        matrix.resize(size.width as usize, size.height as usize, &mut rng);
+
+        Self {
+            perlin,
+            rng,
+            blobs,
+            wave: WaveState::default(),
+            matrix,
+            bounds,
+            size,
+            mode_index: 0,
+            seconds_since_switch: 0.0,
+            frame_counter: 0,
+        }
+    }
+
+    fn update(&mut self, dt: f64, elapsed: f64, size: Rect) {
+        if size != self.size {
+            self.on_resize(size);
+        }
+
+        self.seconds_since_switch += dt;
+        if self.seconds_since_switch >= MODE_DURATION {
+            self.seconds_since_switch = 0.0;
+            self.mode_index = (self.mode_index + 1) % 3;
+        }
+
+        self.update_blobs(dt, elapsed);
+        self.wave.update(dt);
+        self.matrix
+            .update(dt, self.size.height as usize, &mut self.rng);
+
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+    }
+
+    fn on_resize(&mut self, size: Rect) {
+        self.size = size;
+        self.bounds = canvas_extent(size);
+        let blob_count = compute_blob_count(self.bounds);
+        self.blobs = make_blobs(self.bounds, blob_count, &mut self.rng);
+        self.matrix
+            .resize(size.width as usize, size.height as usize, &mut self.rng);
+    }
+
+    fn update_blobs(&mut self, dt: f64, elapsed: f64) {
+        for blob in &mut self.blobs {
+            blob.step(dt, self.bounds, elapsed, &self.perlin);
+        }
+    }
+
+    fn current_mode(&self) -> AnimationMode {
+        match self.mode_index % 3 {
+            0 => AnimationMode::Blobfield,
+            1 => AnimationMode::NeonWave,
+            _ => AnimationMode::CyberRain,
+        }
+    }
+
+    fn render(&self, f: &mut Frame, size: Rect, elapsed: f64) {
+        match self.current_mode() {
+            AnimationMode::Blobfield => self.render_blobs(f, size, elapsed),
+            AnimationMode::NeonWave => self.render_wave(f, size, elapsed),
+            AnimationMode::CyberRain => self.render_matrix(f, size),
+        }
+    }
+
+    fn render_blobs(&self, f: &mut Frame, size: Rect, time: f64) {
+        let (half_width, half_height) = canvas_extent(size);
+        let blobs = &self.blobs;
+        let perlin = &self.perlin;
+
+        let canvas = Canvas::default()
+            .block(
+                ratatui::widgets::Block::default()
+                    .title("Marugoto Nebula")
+                    .borders(ratatui::widgets::Borders::ALL),
+            )
+            .x_bounds([-half_width, half_width])
+            .y_bounds([-half_height, half_height])
+            .paint(|ctx| {
+                for blob in blobs {
+                    let reach = blob.max_extent();
+                    let min_x = (blob.cx - reach).floor() as i32;
+                    let max_x = (blob.cx + reach).ceil() as i32;
+                    let min_y = (blob.cy - reach).floor() as i32;
+                    let max_y = (blob.cy + reach).ceil() as i32;
+                    let color_style = Style::default().fg(blob.color);
+
+                    for x in min_x..=max_x {
+                        let fx = x as f64;
+                        if fx < -half_width || fx > half_width {
+                            continue;
+                        }
+
+                        for y in min_y..=max_y {
+                            let fy = y as f64;
+                            if fy < -half_height || fy > half_height {
+                                continue;
+                            }
+
+                            let dx = fx - blob.cx;
+                            let dy = fy - blob.cy;
+                            let distance = (dx * dx + dy * dy).sqrt();
+                            let angle = dy.atan2(dx);
+                            let radius = blob.radius_at(angle, perlin, time).max(0.1);
+
+                            if distance > radius {
+                                continue;
+                            }
+
+                            let normalized = 1.0 - (distance / radius).clamp(0.0, 1.0);
+                            let tex = perlin.get([
+                                blob.seed + dx * 0.12,
+                                blob.seed * 0.5 + dy * 0.12,
+                                time * 0.25,
+                            ]);
+                            let texture_component = (tex + 1.0) * 0.5;
+                            let intensity =
+                                (normalized * 0.7 + texture_component * 0.3).clamp(0.0, 1.0);
+                            let mut idx = (intensity
+                                * (SHADING_CHARS.len().saturating_sub(1) as f64))
+                                .round() as usize;
+                            idx = idx.min(SHADING_CHARS.len() - 1);
+                            let symbol = SHADING_CHARS[idx];
+
+                            let line = Line::styled(symbol.to_string(), color_style);
+                            ctx.print(fx, fy, line);
+                        }
+                    }
+                }
+
+                paint_ascii_title(ctx);
+            });
+
+        f.render_widget(canvas, size);
+    }
+
+    fn render_wave(&self, f: &mut Frame, size: Rect, time: f64) {
+        let (half_width, half_height) = canvas_extent(size);
+        let phase = self.wave.phase;
+        let palette = [' ', '.', ':', '-', '~', '*', 'o', '@'];
+
+        let canvas = Canvas::default()
+            .block(
+                ratatui::widgets::Block::default()
+                    .title("Neon Tide")
+                    .borders(ratatui::widgets::Borders::ALL),
+            )
+            .x_bounds([-half_width, half_width])
+            .y_bounds([-half_height, half_height])
+            .paint(|ctx| {
+                for xi in 0..size.width {
+                    let fx = -half_width + xi as f64 + 0.5;
+                    let norm = if half_width.abs() < f64::EPSILON {
+                        0.0
+                    } else {
+                        fx / half_width
+                    };
+                    let wave = (norm * 3.5 + time * 1.2 + phase).sin()
+                        + (norm * 6.8 - time * 0.8).cos() * 0.6
+                        + (time * 0.4).sin() * 0.2;
+                    let center = wave * half_height * 0.35;
+                    let thickness = (wave.abs() * 0.5 + 0.4) * 12.0;
+                    let start = (center - thickness).max(-half_height);
+                    let end = (center + thickness).min(half_height);
+                    let start_y = start.floor() as i32;
+                    let end_y = end.ceil() as i32;
+
+                    for yi in start_y..=end_y {
+                        let fy = yi as f64;
+                        let distance = (fy - center).abs();
+                        let intensity = (1.0 - distance / thickness).clamp(0.0, 1.0);
+                        let idx = (intensity.powf(1.3) * (palette.len() - 1) as f64)
+                            .round()
+                            .clamp(0.0, (palette.len() - 1) as f64)
+                            as usize;
+                        let glyph = palette[idx];
+                        let color = if intensity > 0.75 {
+                            Color::Rgb(120, 255, 250)
+                        } else if intensity > 0.45 {
+                            Color::Rgb(60, 200, 255)
+                        } else {
+                            Color::Rgb(20, 120, 200)
+                        };
+                        ctx.print(
+                            fx,
+                            fy,
+                            Line::styled(glyph.to_string(), Style::default().fg(color)),
+                        );
+                    }
+                }
+                paint_ascii_title(ctx);
+            });
+
+        f.render_widget(canvas, size);
+    }
+
+    fn render_matrix(&self, f: &mut Frame, size: Rect) {
+        let width = size.width as usize;
+        let height = size.height as usize;
+        let mut lines = Vec::with_capacity(height);
+        let streams = &self.matrix.columns;
+        let frame = self.frame_counter;
+        let glyphs = ['0', '1', '░', '▒', '▓', '✶', '✹', '⋄'];
+
+        for row in 0..height {
+            let mut spans = Vec::with_capacity(width);
+            let y = row as f64;
+
+            for col in 0..width {
+                let styled = if let Some(stream) = streams.get(col) {
+                    if y >= stream.head - stream.length && y <= stream.head {
+                        let intensity = 1.0 - (stream.head - y) / stream.length;
+                        let hash = ((col as u64).wrapping_mul(73856093)
+                            ^ (row as u64).wrapping_mul(19349663)
+                            ^ frame.wrapping_mul(83492791))
+                        .wrapping_mul(1664525);
+                        let glyph_idx = (hash as usize) % glyphs.len();
+                        let glyph = if stream.head - y < 0.8 {
+                            '✢'
+                        } else {
+                            glyphs[glyph_idx]
+                        };
+                        let color = if stream.head - y < 0.8 {
+                            Color::Rgb(180, 255, 200)
+                        } else if intensity > 0.6 {
+                            Color::Rgb(90, 230, 140)
+                        } else {
+                            Color::Rgb(30, 120, 80)
+                        };
+                        Some(Span::styled(glyph.to_string(), Style::default().fg(color)))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                spans.push(styled.unwrap_or_else(|| Span::raw(" ")));
+            }
+            lines.push(Line::from(spans));
+        }
+
+        overlay_ascii_title(&mut lines);
+
+        let paragraph = Paragraph::new(lines).alignment(Alignment::Left).block(
+            ratatui::widgets::Block::default()
+                .title("Cyber Rain")
+                .borders(ratatui::widgets::Borders::ALL),
+        );
+
+        f.render_widget(paragraph, size);
+    }
+}
+
+#[derive(Default)]
+struct WaveState {
+    phase: f64,
+}
+
+impl WaveState {
+    fn update(&mut self, dt: f64) {
+        self.phase = (self.phase + dt * 0.7) % (TAU * 16.0);
+    }
+}
+
+struct MatrixState {
+    columns: Vec<MatrixColumn>,
+}
+
+impl MatrixState {
+    fn new() -> Self {
+        Self {
+            columns: Vec::new(),
+        }
+    }
+
+    fn resize(&mut self, width: usize, height: usize, rng: &mut LcgRng) {
+        if self.columns.len() > width {
+            self.columns.truncate(width);
+        }
+        while self.columns.len() < width {
+            let mut column = MatrixColumn::default();
+            column.reset(height, rng);
+            self.columns.push(column);
+        }
+        let height_f = height as f64;
+        for column in &mut self.columns {
+            if column.length > height_f {
+                column.length = height_f * 0.8;
+            }
+        }
+    }
+
+    fn update(&mut self, dt: f64, height: usize, rng: &mut LcgRng) {
+        let height_f = height as f64;
+        for column in &mut self.columns {
+            if column.reset_delay > 0.0 {
+                column.reset_delay -= dt;
+                if column.reset_delay > 0.0 {
+                    continue;
+                }
+            }
+
+            column.head += column.speed * dt;
+            if column.head - column.length > height_f + 4.0 {
+                column.reset(height, rng);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct MatrixColumn {
+    head: f64,
+    length: f64,
+    speed: f64,
+    reset_delay: f64,
+}
+
+impl MatrixColumn {
+    fn reset(&mut self, height: usize, rng: &mut LcgRng) {
+        let height_f = height as f64;
+        self.length = rng
+            .gen_range(inclusive_range(height_f * 0.25, height_f * 0.75))
+            .max(4.0)
+            .min((height_f * 0.9).max(4.0));
+        self.speed = rng.gen_range(inclusive_range(12.0, 28.0));
+        self.head = -rng.gen_range(inclusive_range(0.0, height_f * 0.6));
+        self.reset_delay = rng.gen_range(inclusive_range(0.0, 0.6));
+    }
+}
+
+fn paint_ascii_title(ctx: &mut ratatui::widgets::canvas::Context<'_>) {
+    let title_style = Style::default().fg(Color::White);
+    let start_y = (TITLE_ASCII.len() as f64 - 1.0) / 2.0;
+
+    for (idx, line) in TITLE_ASCII.iter().enumerate() {
+        let width = line.chars().count() as f64;
+        let y = start_y - idx as f64;
+        ctx.print(
+            -width / 2.0,
+            y,
+            Line::styled((*line).to_string(), title_style),
+        );
+    }
+}
+
+fn overlay_ascii_title(lines: &mut [Line]) {
+    if lines.is_empty() {
+        return;
+    }
+
+    let height = lines.len();
+    let width = lines[0].spans.len();
+    if width == 0 {
+        return;
+    }
+
+    let start_row = if height > TITLE_ASCII.len() {
+        (height - TITLE_ASCII.len()) / 2
+    } else {
+        0
+    };
+
+    for (offset, text) in TITLE_ASCII.iter().enumerate() {
+        let row = start_row + offset;
+        if row >= height {
+            break;
+        }
+
+        let line_chars: Vec<char> = text.chars().collect();
+        let line_width = line_chars.len();
+        let start_col = if width > line_width {
+            (width - line_width) / 2
+        } else {
+            0
+        };
+
+        for (i, ch) in line_chars.into_iter().enumerate() {
+            let col = start_col + i;
+            if col >= width {
+                break;
+            }
+            lines[row].spans[col] = Span::styled(ch.to_string(), Style::default().fg(Color::White));
+        }
+    }
+}
+
+fn compute_blob_count(bounds: (f64, f64)) -> usize {
+    let approx = ((bounds.0 * bounds.1) / 260.0).round() as usize;
+    approx.max(8).min(18)
+}
 
 struct LcgRng {
     state: u64,
@@ -159,13 +582,8 @@ fn main() -> Result<()> {
 
 fn run_app(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> Result<()> {
     let initial_area = terminal.size()?;
-    let mut rng = LcgRng::from_entropy();
-    let bounds = canvas_extent(initial_area);
-    let approx = ((bounds.0 * bounds.1) / 260.0).round() as usize;
-    let blob_count = approx.max(8).min(18);
-    let mut blobs = make_blobs(bounds, blob_count, &mut rng);
+    let mut app = AnimationApp::new(initial_area);
 
-    let perlin = Perlin::new(0);
     let mut last_frame = Instant::now();
     let frame_duration = Duration::from_millis(1000 / FPS);
     let app_start = Instant::now();
@@ -175,13 +593,11 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> Result
         let dt = now.duration_since(last_frame).as_secs_f64();
         last_frame = now;
 
-        let bounds = canvas_extent(terminal.size()?);
         let elapsed = app_start.elapsed().as_secs_f64();
-        for blob in blobs.iter_mut() {
-            blob.step(dt, bounds, elapsed, &perlin);
-        }
+        let current_size = terminal.size()?;
+        app.update(dt, elapsed, current_size);
 
-        terminal.draw(|f| draw_ui(f, &blobs, &perlin, elapsed))?;
+        terminal.draw(|f| app.render(f, current_size, elapsed))?;
 
         if event::poll(frame_duration)? {
             if let Event::Key(key) = event::read()? {
@@ -193,86 +609,6 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> Result
     }
 
     Ok(())
-}
-
-fn draw_ui(f: &mut Frame, blobs: &[Blob], perlin: &Perlin, time: f64) {
-    let size = f.size();
-    let (half_width, half_height) = canvas_extent(size);
-
-    let canvas = Canvas::default()
-        .block(
-            ratatui::widgets::Block::default()
-                .title("Blob Animation")
-                .borders(ratatui::widgets::Borders::ALL),
-        )
-        .x_bounds([-half_width, half_width])
-        .y_bounds([-half_height, half_height])
-        .paint(|ctx| {
-            for blob in blobs {
-                let reach = blob.max_extent();
-                let min_x = (blob.cx - reach).floor() as i32;
-                let max_x = (blob.cx + reach).ceil() as i32;
-                let min_y = (blob.cy - reach).floor() as i32;
-                let max_y = (blob.cy + reach).ceil() as i32;
-                let color_style = Style::default().fg(blob.color);
-
-                for x in min_x..=max_x {
-                    let fx = x as f64;
-                    if fx < -half_width || fx > half_width {
-                        continue;
-                    }
-
-                    for y in min_y..=max_y {
-                        let fy = y as f64;
-                        if fy < -half_height || fy > half_height {
-                            continue;
-                        }
-
-                        let dx = fx - blob.cx;
-                        let dy = fy - blob.cy;
-                        let distance = (dx * dx + dy * dy).sqrt();
-                        let angle = dy.atan2(dx);
-                        let radius = blob.radius_at(angle, perlin, time).max(0.1);
-
-                        if distance > radius {
-                            continue;
-                        }
-
-                        let normalized = 1.0 - (distance / radius).clamp(0.0, 1.0);
-                        let tex = perlin.get([
-                            blob.seed + dx * 0.15,
-                            blob.seed * 0.5 + dy * 0.15,
-                            time * 0.3,
-                        ]);
-                        let texture_component = (tex + 1.0) * 0.5;
-                        let intensity =
-                            (normalized * 0.7 + texture_component * 0.3).clamp(0.0, 1.0);
-                        let mut idx = (intensity * (SHADING_CHARS.len().saturating_sub(1) as f64))
-                            .round() as usize;
-                        idx = idx.min(SHADING_CHARS.len() - 1);
-                        let symbol = SHADING_CHARS[idx];
-
-                        let line = Line::styled(symbol.to_string(), color_style);
-                        ctx.print(fx, fy, line);
-                    }
-                }
-            }
-
-            let title_style = Style::default().fg(Color::White);
-            let start_y = (TITLE_ASCII.len() as f64 - 1.0) / 2.0;
-
-            for (idx, line) in TITLE_ASCII.iter().enumerate() {
-                let width = line.chars().count() as f64;
-                let y = start_y - idx as f64;
-                ctx.print(
-                    -width / 2.0,
-                    y,
-                    Line::styled((*line).to_string(), title_style),
-                );
-            }
-        });
-
-    f.render_widget(canvas, size);
 }
 
 fn canvas_extent(area: Rect) -> (f64, f64) {
